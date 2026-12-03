@@ -48,6 +48,7 @@ jobs:
       - name: Resolve 零协 latest package
         id: rel
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_URL: ${{ inputs.source_url || '' }}
         run: |
           set -euo pipefail
@@ -61,6 +62,7 @@ jobs:
           # 取最近 10 个 release，找第一个含 LimbusLocalize*.7z/.zip 资产的（优先 7z）
           api=$(curl -fsSL \
             -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "User-Agent: limbuskj-glyph-pack" \
             "https://api.github.com/repos/LocalizeLimbusCompany/LocalizeLimbusCompany/releases?per_page=10")
           resolved=$(echo "$api" | python3 -c "
@@ -159,36 +161,110 @@ jobs:
           fi
           find source_in -maxdepth 5 -type d | head -30
 
-      - name: Audit glyph map against corpus (dry-run)
+      - name: Audit glyph map against corpus (with safe auto-heal)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ZTAG: ${{ needs.check.outputs.zero_tag }}
-          MAPVER: ${{ needs.check.outputs.map_version }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          if ! python3 scripts/audit_glyph_map.py --corpus source_in > audit_output.txt 2>&1; then
-            cat audit_output.txt
-            {
-              echo "## ❌ 字形闭环审计失败"
-              echo ""
-              echo "- 零协源：\`${ZTAG}\`"
-              echo "- 表版本：\`${MAPVER}\`"
-              echo ""
-              echo '```text'
-              cat audit_output.txt
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+          CUR_MAPVER=$(python3 -c "import json; print(json.load(open('assets/glyph_map.json'))['version'])")
+          export MAPVER="$CUR_MAPVER"
+          FINAL_MAPVER="$CUR_MAPVER"
+          FINAL_HEALED="false"
+          FINAL_HEAL_SUMMARY=""
 
-            curl -fsSL -L -o ghcruise_ref.zip \
-              "https://github.com/ghcruise/LimbusCompany-IOS-Localization/releases/latest/download/localize_jp.zip" || true
+          if ! python3 scripts/audit_glyph_map.py --strict --corpus source_in > audit_output.txt 2>&1; then
+            cat audit_output.txt
+
+            REF_INFO=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "User-Agent: limbuskj-glyph-pack" \
+              "https://api.github.com/repos/ghcruise/LimbusCompany-IOS-Localization/releases?per_page=5" \
+              | python3 -c "
+          import sys, json
+          rels = sorted(json.load(sys.stdin), key=lambda r: r.get('published_at') or '', reverse=True)
+          for r in rels:
+              for a in (r.get('assets') or []):
+                  if a.get('name') == 'localize_jp.zip':
+                      print(r.get('tag_name', 'latest'))
+                      print(a['browser_download_url'])
+                      sys.exit(0)
+          " || true)
+            REF_TAG=$(echo "$REF_INFO" | sed -n 1p)
+            REF_URL=$(echo "$REF_INFO" | sed -n 2p)
+            if [ -z "${REF_URL:-}" ]; then
+              REF_TAG="latest"
+              REF_URL="https://github.com/ghcruise/LimbusCompany-IOS-Localization/releases/latest/download/localize_jp.zip"
+            fi
+            echo "Fetching reference pack: ghcruise ${REF_TAG} (${REF_URL})"
+            curl -fsSL -L -o ghcruise_ref.zip "$REF_URL" || true
+
+            HEALED=false
             if [ -s ghcruise_ref.zip ] && file ghcruise_ref.zip | grep -qi 'Zip'; then
               python3 scripts/diff_from_reference.py \
                 --llc source_in \
-                --ref ghcruise_ref.zip > diff_suggest.txt 2>&1 || true
+                --ref ghcruise_ref.zip \
+                --auto-heal \
+                --auto-bump \
+                --max-auto-apply 30 \
+                --ref-label "ghcruise ${REF_TAG}" \
+                --json-out diff_result.json > diff_suggest.txt 2>&1 || true
+              cat diff_suggest.txt
+
+              APPLIED=$(python3 -c "import json, pathlib; p=pathlib.Path('diff_result.json'); print('true' if p.exists() and json.loads(p.read_text(encoding='utf-8')).get('applied') else 'false')")
+              if [ "$APPLIED" = "true" ]; then
+                if python3 scripts/audit_glyph_map.py --strict --corpus source_in > audit_after_heal.txt 2>&1; then
+                  HEALED=true
+                  NEW_MAPVER=$(python3 -c "import json; print(json.load(open('assets/glyph_map.json'))['version'])")
+                  HEAL_SUMMARY=$(python3 - <<'PY'
+          import json
+          d = json.load(open("diff_result.json", encoding="utf-8"))
+          ks = "".join(d.get("keep_safe") or [])
+          rmap = d.get("replace_single") or {}
+          rs = ", ".join(f"{k}->{v}" for k, v in rmap.items())
+          parts = []
+          if ks:
+              parts.append(f"safe+{len(ks)}({ks})")
+          if rs:
+              parts.append(f"map+{len(rmap)}({rs})")
+          print("; ".join(parts))
+          PY
+          )
+                  FINAL_MAPVER="$NEW_MAPVER"
+                  FINAL_HEALED="true"
+                  FINAL_HEAL_SUMMARY="${HEAL_SUMMARY} [ref: ghcruise ${REF_TAG}]"
+                  cat audit_after_heal.txt
+                  {
+                    echo "## 🩹 自动自愈字形表成功"
+                    echo ""
+                    echo "- 零协源：\`${ZTAG}\`"
+                    echo "- 对照源：\`ghcruise ${REF_TAG}\`"
+                    echo "- 表版本：\`${CUR_MAPVER}\` → \`${NEW_MAPVER}\`"
+                    echo "- 增补项：\`${HEAL_SUMMARY}\`"
+                  } >> "$GITHUB_STEP_SUMMARY"
+                else
+                  echo "Re-audit failed after auto-heal; rolling back assets" >&2
+                  cat audit_after_heal.txt >&2 || true
+                  git checkout -- assets/glyph_map.json assets/safe_charset.txt
+                fi
+              fi
             fi
 
-            python3 - <<'PY' > alert_issue.md
+            if [ "$HEALED" != "true" ]; then
+              {
+                echo "## ❌ 字形闭环审计失败"
+                echo ""
+                echo "- 零协源：\`${ZTAG}\`"
+                echo "- 表版本：\`${MAPVER}\`"
+                echo ""
+                echo '```text'
+                cat audit_output.txt
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+
+              python3 - <<'PY' > alert_issue.md
           import os
           from pathlib import Path
 
@@ -198,8 +274,10 @@ jobs:
           audit_txt = Path("audit_output.txt").read_text(encoding="utf-8", errors="replace").strip()
           diff_p = Path("diff_suggest.txt")
           diff_txt = diff_p.read_text(encoding="utf-8", errors="replace").strip() if diff_p.exists() else ""
+          reaudit_p = Path("audit_after_heal.txt")
+          reaudit_txt = reaudit_p.read_text(encoding="utf-8", errors="replace").strip() if reaudit_p.exists() else ""
 
-          print(f"自动同步流水线检测到零协新版本 **`{ztag}`** 存在未覆盖的字形或字符，闭环校验失败并已中止构建。")
+          print(f"自动同步流水线检测到零协新版本 **`{ztag}`** 存在无法自动自愈的字形/字符差异，闭环校验失败并已中止构建。")
           print()
           print(f"- **零协版本**：`{ztag}`")
           print(f"- **当前字形表**：`{mapver}`")
@@ -211,46 +289,58 @@ jobs:
           print("```")
           if diff_txt:
               print()
-              print("### 自动差分建议（对照 `ghcruise` 最新 Release）")
+              print("### 自动差分分析（对照 `ghcruise` 最新 Release）")
               print("```text")
               print(diff_txt[:6000])
+              print("```")
+          if reaudit_txt:
+              print()
+              print("### 自愈后复审失败（已回滚 assets）")
+              print("```text")
+              print(reaudit_txt[:3000])
               print("```")
           print()
           print("### 本地快速修复命令")
           print("```bash")
-          print("python3 scripts/diff_from_reference.py --llc LimbusLocalize.zip --ref localize_jp.zip --apply --new-version YYYY-MM-DD.fullN")
-          print("python3 scripts/audit_glyph_map.py --corpus LimbusLocalize.zip")
+          print("python3 scripts/diff_from_reference.py --llc LimbusLocalize.zip --ref localize_jp.zip --apply --auto-bump")
+          print("python3 scripts/audit_glyph_map.py --strict --corpus LimbusLocalize.zip")
           print("```")
           PY
 
-            gh label create glyph-sync-alert \
-              --repo "$GITHUB_REPOSITORY" \
-              --color D93F0B \
-              --description "Automated glyph closure check alert" \
-              --force || true
-
-            ISSUE_NUM=$(gh issue list \
-              --repo "$GITHUB_REPOSITORY" \
-              --label glyph-sync-alert \
-              --state open \
-              --json number \
-              --jq '.[0].number // empty' || true)
-
-            if [ -n "${ISSUE_NUM:-}" ]; then
-              gh issue edit "$ISSUE_NUM" \
+              gh label create glyph-sync-alert \
                 --repo "$GITHUB_REPOSITORY" \
-                --title "[auto-sync] 字形闭环校验失败：零协 ${ZTAG}" \
-                --body-file alert_issue.md || true
-            else
-              gh issue create \
+                --color D93F0B \
+                --description "Automated glyph closure check alert" \
+                --force || true
+
+              ISSUE_NUM=$(gh issue list \
                 --repo "$GITHUB_REPOSITORY" \
                 --label glyph-sync-alert \
-                --title "[auto-sync] 字形闭环校验失败：零协 ${ZTAG}" \
-                --body-file alert_issue.md || true
+                --state open \
+                --json number \
+                --jq '.[0].number // empty' || true)
+
+              if [ -n "${ISSUE_NUM:-}" ]; then
+                gh issue edit "$ISSUE_NUM" \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --title "[auto-sync] 字形闭环校验失败：零协 ${ZTAG}" \
+                  --body-file alert_issue.md || true
+              else
+                gh issue create \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --label glyph-sync-alert \
+                  --title "[auto-sync] 字形闭环校验失败：零协 ${ZTAG}" \
+                  --body-file alert_issue.md || true
+              fi
+              exit 1
             fi
-            exit 1
+          else
+            cat audit_output.txt
           fi
-          cat audit_output.txt
+
+          echo "CURRENT_MAPVER=${FINAL_MAPVER}" >> "$GITHUB_ENV"
+          echo "AUTO_HEALED=${FINAL_HEALED}" >> "$GITHUB_ENV"
+          echo "AUTO_HEAL_SUMMARY=${FINAL_HEAL_SUMMARY}" >> "$GITHUB_ENV"
 
       - name: Pack jp.zip (closure check is fail-fast)
         run: |
@@ -271,7 +361,7 @@ jobs:
           print("| 项 | 值 |")
           print("|---|---|")
           print("| 零协源 | ${{ needs.check.outputs.zero_tag }} |")
-          print("| 表版本 | ${{ needs.check.outputs.map_version }} |")
+          print(f"| 表版本 | {r['glyph_map_version']} |")
           print(f"| 文件数 | {r['files']} |")
           print(f"| 条目 | single={r['entries']['single']} / phrase={r['entries']['phrase']} |")
           print(f"| 单字命中 | {r['single_hits_total']} |")
@@ -280,18 +370,25 @@ jobs:
           print(f"| sha256 | `{sha}` |")
           PY
 
-      - name: Update build state
+      - name: Update build state (and auto-healed assets)
+        env:
+          ZTAG: ${{ needs.check.outputs.zero_tag }}
         run: |
           set -euo pipefail
           assets_hash=$(cat assets/glyph_map.json assets/safe_charset.txt scripts/pack_zero_to_jp.py | sha256sum | cut -d' ' -f1)
-          echo "${{ needs.check.outputs.zero_tag }}:${assets_hash}" > .build-state
+          echo "${ZTAG}:${assets_hash}" > .build-state
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .build-state
+          git add assets/glyph_map.json assets/safe_charset.txt .build-state
           if git diff --staged --quiet; then
             echo "build state unchanged (content identical)"
           else
-            git commit -m "chore: build state -> 零协 ${{ needs.check.outputs.zero_tag }} (map ${{ needs.check.outputs.map_version }})"
+            if [ "${AUTO_HEALED:-false}" = "true" ]; then
+              MSG="chore(auto-sync): auto-heal map -> ${CURRENT_MAPVER} & build 零协 ${ZTAG}"
+            else
+              MSG="chore: build state -> 零协 ${ZTAG} (map ${CURRENT_MAPVER})"
+            fi
+            git commit -m "$MSG"
             git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)"
             git push
             echo "build state updated & pushed"
@@ -312,7 +409,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ZTAG: ${{ needs.check.outputs.zero_tag }}
-          MAPVER: ${{ needs.check.outputs.map_version }}
+          MAPVER: ${{ env.CURRENT_MAPVER }}
         run: |
           set -euo pipefail
           TAG="jp-${ZTAG}"
@@ -322,9 +419,12 @@ jobs:
 
           ztag = os.environ["ZTAG"]
           mapver = os.environ["MAPVER"]
+          healed = os.environ.get("AUTO_HEALED") == "true"
+          heal_summary = os.environ.get("AUTO_HEAL_SUMMARY", "").strip()
           now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          heal_line = f"\n- **自动自愈增补**：`{heal_summary}`" if (healed and heal_summary) else ""
           print(textwrap.dedent(f"""\
-          自动构建：零协源 `{ztag}` · 表版本 `{mapver}` · 构建时间 {now}
+          自动构建：零协源 `{ztag}` · 表版本 `{mapver}` · 构建时间 {now}{heal_line}
 
           ### 产物说明
           - `jp.zip`：安卓全树包（`Android/data/com.ProjectMoon.LimbusCompany/files/Assets/Resources_moved/Localize/jp/**`），解压合并至内部存储根目录即可
@@ -351,9 +451,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ZTAG: ${{ needs.check.outputs.zero_tag }}
-          MAPVER: ${{ needs.check.outputs.map_version }}
+          MAPVER: ${{ env.CURRENT_MAPVER }}
         run: |
           set -euo pipefail
+          EXTRA=""
+          if [ "${AUTO_HEALED:-false}" = "true" ] && [ -n "${AUTO_HEAL_SUMMARY:-}" ]; then
+            EXTRA="（已自动自愈增补：\`${AUTO_HEAL_SUMMARY}\`）"
+          fi
           OPEN_ISSUES=$(gh issue list \
             --repo "$GITHUB_REPOSITORY" \
             --label glyph-sync-alert \
@@ -364,5 +468,5 @@ jobs:
             [ -n "$num" ] || continue
             gh issue close "$num" \
               --repo "$GITHUB_REPOSITORY" \
-              --comment "已由零协 \`${ZTAG}\`（表版本 \`${MAPVER}\`）构建通过并恢复正常，自动关闭此告警。" || true
+              --comment "已由零协 \`${ZTAG}\`（表版本 \`${MAPVER}\`）构建通过并恢复正常${EXTRA}，自动关闭此告警。" || true
           done

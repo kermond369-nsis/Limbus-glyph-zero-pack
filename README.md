@@ -103,7 +103,9 @@ python3 scripts/audit_glyph_map.py --corpus /path/to/LimbusLocalize.zip
 
 工作流 [.github/workflows/build-jp.yml](./.github/workflows/build-jp.yml) 会在以下情况运行：
 - **定时检查（`schedule`）**：每天 UTC `13:23`（北京时间 `21:23`）错峰查询零协最新 Release，仅当上游版本号或本地表/脚本哈希较 `.build-state` 发生变化时才触发构建与 Release 发布。
-- **失败告警与自动差分**：当零协新增字符导致闭环校验失败时，流水线会自动拉取 `ghcruise` 最新包生成差分建议，并创建或去重更新带有 `glyph-sync-alert` 标签的 GitHub Issue（待构建恢复正常后自动关闭）。
+- **安全自愈与失败告警**：当零协新增字符导致闭环校验失败时，流水线会自动拉取 `ghcruise` 最新 Release 执行 `diff_from_reference.py --auto-heal`：
+  - 若所有新增字符均在 `ghcruise` 中无歧义验证（`MANUAL_REVIEW = 0` 且增补数 ≤ 30）并通过 `--strict` 复审，则自动递增字形表版本、提交回写仓库并继续构建发布；
+  - 若存在控制字符、多字词组歧义或 `ghcruise` 尚未覆盖的新字符，则回滚并创建或去重更新 `glyph-sync-alert` 标签的 GitHub Issue（待构建恢复正常后自动关闭）。
 - **手动触发（`workflow_dispatch`）**：支持传入自定义 `source_url`、`force_rebuild`（强制重建）以及 `publish_release`（是否创建/更新 Release）。
 
 ---

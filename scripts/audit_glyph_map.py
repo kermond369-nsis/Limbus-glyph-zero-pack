@@ -45,6 +45,7 @@ def main() -> None:
     ap.add_argument("--map", default=str(DEFAULT_MAP))
     ap.add_argument("--safe-charset", default=str(DEFAULT_SAFE))
     ap.add_argument("--corpus", default="", help="optional 零协 archive (.zip) for dry-run coverage")
+    ap.add_argument("--strict", action="store_true", help="treat any warnings as audit errors")
     args = ap.parse_args()
 
     data = json.loads(Path(args.map).read_text(encoding="utf-8"))
@@ -135,6 +136,9 @@ def main() -> None:
             print(f"    {ch!r}: {c}")
         if outside:
             errors.append(f"corpus dry-run: {len(outside)} chars outside safe charset")
+
+    if args.strict and warns:
+        errors.append(f"strict mode: {len(warns)} warning(s) treated as errors")
 
     if errors:
         print("\nAUDIT FAILED", file=sys.stderr)

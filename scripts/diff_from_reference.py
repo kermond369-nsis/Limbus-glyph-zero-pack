@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Incremental diff tool comparing 零协 source against reference localization.
+"""Incremental diff & safe auto-heal tool comparing 零协 source against reference localization.
 
 Dry-runs the current glyph map over a 零协 corpus (.zip or directory), compares any
 characters still outside safe_charset against a reference release (such as
@@ -11,11 +11,17 @@ Usage:
     --llc /path/to/LimbusLocalize.zip \
     --ref /path/to/localize_jp.zip
 
-  # Apply unambiguous KEEP_SAFE and REPLACE_SINGLE updates in-place:
+  # Apply unambiguous KEEP_SAFE and REPLACE_SINGLE updates manually:
   python3 scripts/diff_from_reference.py \
     --llc /path/to/LimbusLocalize.zip \
     --ref /path/to/localize_jp.zip \
-    --apply --new-version 2026-11-20.full9
+    --apply --auto-bump
+
+  # Safe CI auto-heal (applies ONLY if MANUAL_REVIEW==0 and total <= max-auto-apply):
+  python3 scripts/diff_from_reference.py \
+    --llc source_in \
+    --ref ghcruise_ref.zip \
+    --auto-heal --auto-bump --max-auto-apply 30 --json-out diff_result.json
 """
 from __future__ import annotations
 
@@ -23,15 +29,28 @@ import argparse
 import difflib
 import json
 import re
+import sys
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MAP = ROOT / "assets/glyph_map.json"
 DEFAULT_SAFE = ROOT / "assets/safe_charset.txt"
 TAG_RE = re.compile(r"<[^>]+>")
+FULLWIDTH_OK = set("《》＆；？！，。、：；“”‘’（）【】—…〜")
+
+
+def is_cjk(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        (0x4E00 <= o <= 0x9FFF)
+        or (0x3400 <= o <= 0x4DBF)
+        or (0xF900 <= o <= 0xFAFF)
+        or (0x20000 <= o <= 0x3FFFF)
+    )
 
 
 def is_hangul(ch: str) -> bool:
@@ -178,7 +197,8 @@ def classify_outside_chars(
     manual_review: list[str] = []
 
     for ch, _ in outside.most_common():
-        if unicodedata.category(ch) == "Cf":
+        # Never auto-approve control/format/private-use/unassigned code points
+        if unicodedata.category(ch).startswith("C"):
             manual_review.append(ch)
             continue
         trans = single_trans.get(ch)
@@ -192,11 +212,24 @@ def classify_outside_chars(
             continue
         if best_tgt == ch and ch in ref_chars and not non_eq_trans.get(ch):
             keep_safe.append(ch)
-        elif best_tgt != ch and (best_tgt in ref_chars or ord(best_tgt) < 128):
+        elif (
+            best_tgt != ch
+            and (is_cjk(ch) or ch in FULLWIDTH_OK)
+            and (best_tgt in ref_chars or ord(best_tgt) < 128)
+            and not unicodedata.category(best_tgt).startswith("C")
+        ):
             replace_single[ch] = best_tgt
         else:
             manual_review.append(ch)
     return keep_safe, replace_single, manual_review
+
+
+def next_version(current_version: str) -> str:
+    """Increment YYYY-MM-DD.fullN to today's UTC date + full(N+1)."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    m = re.search(r"full(\d+)$", current_version.strip())
+    n = int(m.group(1)) + 1 if m else 1
+    return f"{today}.full{n}"
 
 
 def apply_updates(
@@ -207,6 +240,7 @@ def apply_updates(
     keep_safe: list[str],
     replace_single: dict[str, str],
     new_version: str,
+    note_suffix: str = "",
 ) -> None:
     """Write unambiguous KEEP_SAFE and REPLACE_SINGLE additions back to assets."""
     changed_map = False
@@ -224,14 +258,28 @@ def apply_updates(
         gm_data["version"] = new_version
         changed_map = True
 
+    if note_suffix:
+        prev_comment = str(gm_data.get("comment") or "").strip()
+        gm_data["comment"] = f"{prev_comment} {note_suffix}".strip()
+        changed_map = True
+
     if changed_map:
         text = json.dumps(gm_data, ensure_ascii=False, indent=2) + "\n"
         map_path.write_bytes(text.encode("utf-8"))
 
+    safe_set.discard("\r")
     merged = "".join(sorted(safe_set))
     if not merged.endswith("\n"):
         merged += "\n"
     safe_path.write_bytes(merged.encode("utf-8"))
+
+
+def write_json_report(path_str: str, payload: dict) -> None:
+    if not path_str:
+        return
+    Path(path_str).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def main() -> None:
@@ -241,12 +289,22 @@ def main() -> None:
     ap.add_argument("--map", default=str(DEFAULT_MAP))
     ap.add_argument("--safe-charset", default=str(DEFAULT_SAFE))
     ap.add_argument("--apply", action="store_true", help="Apply KEEP_SAFE and REPLACE_SINGLE updates")
-    ap.add_argument("--new-version", default="", help="Optional glyph_map version when using --apply")
+    ap.add_argument(
+        "--auto-heal",
+        action="store_true",
+        help="Safe CI mode: apply ONLY when MANUAL_REVIEW==0 and total <= --max-auto-apply (exit 2 otherwise)",
+    )
+    ap.add_argument("--max-auto-apply", type=int, default=30, help="Max char count allowed for --auto-heal")
+    ap.add_argument("--new-version", default="", help="Optional glyph_map version when applying")
+    ap.add_argument("--auto-bump", action="store_true", help="Auto-increment YYYY-MM-DD.fullN version")
+    ap.add_argument("--ref-label", default="", help="Optional reference tag label recorded in comment")
+    ap.add_argument("--json-out", default="", help="Optional path to write machine-readable JSON summary")
     args = ap.parse_args()
 
     map_path = Path(args.map)
     safe_path = Path(args.safe_charset)
     gm_data = json.loads(map_path.read_text(encoding="utf-8"))
+    cur_version = str(gm_data.get("version") or "")
     raw_map: dict[str, str] = gm_data.get("map") or {}
     safe_set = set(safe_path.read_text(encoding="utf-8"))
 
@@ -260,6 +318,17 @@ def main() -> None:
     outside, examples = find_outside_chars(llc, single, phrases, safe_set)
     print(f"Outside safe_charset characters remaining: {len(outside)}")
     if not outside:
+        write_json_report(
+            args.json_out,
+            {
+                "status": "clean",
+                "applied": False,
+                "version": cur_version,
+                "keep_safe": [],
+                "replace_single": {},
+                "manual_review": [],
+            },
+        )
         return
 
     ref_chars: set[str] = set()
@@ -287,9 +356,82 @@ def main() -> None:
         neq = dict(non_eq_trans[ch].most_common(2))
         print(f"  U+{ord(ch):04X} {ch!r} cnt={outside[ch]} {hint} | single={trans} | non_eq={neq} | ex={examples[ch][:2]}")
 
+    total_auto = len(keep_safe) + len(replace_single)
+    can_auto_heal = (len(manual_review) == 0) and (0 < total_auto <= args.max_auto_apply)
+
+    target_version = args.new_version or (next_version(cur_version) if args.auto_bump else "")
+    ref_tag = f" ({args.ref_label})" if args.ref_label else ""
+    note_suffix = (
+        f"[auto-sync {datetime.now(timezone.utc).strftime('%Y-%m-%d')}{ref_tag}: "
+        f"+{len(keep_safe)} safe, +{len(replace_single)} map]"
+        if (args.apply or args.auto_heal)
+        else ""
+    )
+
+    if args.auto_heal:
+        if not can_auto_heal:
+            reason = (
+                f"manual_review={len(manual_review)}"
+                if manual_review
+                else f"total={total_auto} exceeds max_auto_apply={args.max_auto_apply}"
+            )
+            print(f"\nAUTO-HEAL SKIPPED ({reason}); manual review required.")
+            write_json_report(
+                args.json_out,
+                {
+                    "status": "needs_manual",
+                    "applied": False,
+                    "reason": reason,
+                    "version": cur_version,
+                    "keep_safe": keep_safe,
+                    "replace_single": replace_single,
+                    "manual_review": manual_review,
+                },
+            )
+            sys.exit(2)
+        apply_updates(map_path, safe_path, gm_data, safe_set, keep_safe, replace_single, target_version, note_suffix)
+        final_ver = target_version or cur_version
+        print(f"\nAUTO-HEALED: +{len(keep_safe)} KEEP_SAFE, +{len(replace_single)} REPLACE_SINGLE -> {final_ver}")
+        write_json_report(
+            args.json_out,
+            {
+                "status": "healed",
+                "applied": True,
+                "version": final_ver,
+                "keep_safe": keep_safe,
+                "replace_single": replace_single,
+                "manual_review": [],
+            },
+        )
+        return
+
     if args.apply:
-        apply_updates(map_path, safe_path, gm_data, safe_set, keep_safe, replace_single, args.new_version)
-        print(f"\nApplied {len(keep_safe)} KEEP_SAFE + {len(replace_single)} REPLACE_SINGLE updates.")
+        apply_updates(map_path, safe_path, gm_data, safe_set, keep_safe, replace_single, target_version, note_suffix)
+        final_ver = target_version or cur_version
+        print(f"\nApplied {len(keep_safe)} KEEP_SAFE + {len(replace_single)} REPLACE_SINGLE updates -> {final_ver}")
+        write_json_report(
+            args.json_out,
+            {
+                "status": "applied",
+                "applied": True,
+                "version": final_ver,
+                "keep_safe": keep_safe,
+                "replace_single": replace_single,
+                "manual_review": manual_review,
+            },
+        )
+    else:
+        write_json_report(
+            args.json_out,
+            {
+                "status": "report_only",
+                "applied": False,
+                "version": cur_version,
+                "keep_safe": keep_safe,
+                "replace_single": replace_single,
+                "manual_review": manual_review,
+            },
+        )
 
 
 if __name__ == "__main__":
