@@ -200,6 +200,10 @@ def build(input_path: Path, output: Path, glyph_map: Path, safe_charset: Path,
             if src.name.startswith(".") or src.name == "version.txt":
                 continue
             rel = src.relative_to(content)
+            if rel.parts and rel.parts[0].lower() == "info":
+                continue
+            if src.suffix.lower() != ".json":
+                continue
             parts = list(rel.parts)
             parts[-1] = ensure_prefix(parts[-1], prefix)
             dest = out_root.joinpath(*parts)
