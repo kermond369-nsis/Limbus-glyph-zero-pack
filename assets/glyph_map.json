@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-03.full10",
-  "comment": "Rebuilt glyph map (full9). Source behavior: ghcruise/pzwboy replacement logic. 1443 single-char entries + 20 phrase rules = 1463 total entries. 2026-11-20: incremental update against 零协 2026111901 & ghcruise v1.119.1-alpha (+18 single-char mappings: 菈焗锹阉嘬〜挎铬缟蘑菇戗阖搂苯硌鳃睑 + 1 zero-width strip rule U+200C->\"). [auto-sync 2026-12-03 (ghcruise v1.120.1): +2 safe, +0 map]",
+  "version": "2026-12-11.full11",
+  "comment": "Rebuilt glyph map (full9). Source behavior: ghcruise/pzwboy replacement logic. 1443 single-char entries + 20 phrase rules = 1463 total entries. 2026-11-20: incremental update against 零协 2026111901 & ghcruise v1.119.1-alpha (+18 single-char mappings: 菈焗锹阉嘬〜挎铬缟蘑菇戗阖搂苯硌鳃睑 + 1 zero-width strip rule U+200C->\"). [auto-sync 2026-12-03 (ghcruise v1.120.1): +2 safe, +0 map] [auto-sync 2026-12-11 (ghcruise v1.121.0): +1 safe, +1 map]",
   "map": {
     "《": "「",
     "》": "」",
@@ -1464,6 +1464,7 @@
     "硌": "挌",
     "鳃": "鰓",
     "睑": "瞼",
-    "‌": ""
+    "‌": "",
+    "驴": "驢"
   }
 }
